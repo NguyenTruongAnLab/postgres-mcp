@@ -7,6 +7,7 @@ import pytest_asyncio
 from psycopg.sql import SQL
 from psycopg.sql import Literal
 
+from postgres_mcp.sql import ResultTruncation
 from postgres_mcp.sql import SafeSqlDriver
 from postgres_mcp.sql import SqlDriver
 
@@ -131,7 +132,7 @@ async def test_select_with_malicious_comment(safe_driver):
     """
     with pytest.raises(
         ValueError,
-        match="Error validating query",
+        match="Multi-statement",
     ):
         await safe_driver.execute_query(query)
 
@@ -194,9 +195,17 @@ async def test_select_with_commit(safe_driver):
     """
     with pytest.raises(
         ValueError,
-        match="Error validating query",
+        match="Multi-statement",
     ):
         await safe_driver.execute_query(query)
+
+    # A lone COMMIT is a single statement, so the statement-type check is its
+    # only line of defense.
+    with pytest.raises(
+        ValueError,
+        match="Error validating query",
+    ):
+        await safe_driver.execute_query("COMMIT")
 
 
 @pytest.mark.asyncio
@@ -213,14 +222,25 @@ async def test_explain_plan(safe_driver, mock_sql_driver):
 
 
 @pytest.mark.asyncio
-async def test_explain_analyze_blocked(safe_driver):
-    """Test that EXPLAIN ANALYZE is blocked"""
+async def test_explain_analyze_select_allowed(safe_driver, mock_sql_driver):
+    """EXPLAIN ANALYZE over a SELECT executes read-only work and is allowed"""
     query = """
     EXPLAIN ANALYZE
     SELECT id, name FROM users
     """
-    with pytest.raises(ValueError, match="Error validating query"):
-        await safe_driver.execute_query(query)
+    await safe_driver.execute_query(query)
+    mock_sql_driver.execute_query.assert_awaited_once_with("/* crystaldba */ " + query, params=None, force_readonly=True)
+
+
+@pytest.mark.asyncio
+async def test_explain_analyze_non_select_blocked(safe_driver):
+    """EXPLAIN ANALYZE over anything but a SELECT is still rejected"""
+    for query in (
+        "EXPLAIN ANALYZE UPDATE users SET status = 'active'",
+        "EXPLAIN ANALYZE DELETE FROM users WHERE id = 1",
+    ):
+        with pytest.raises(ValueError, match="Error validating query"):
+            await safe_driver.execute_query(query)
 
 
 @pytest.mark.asyncio
@@ -232,9 +252,17 @@ async def test_begin_transaction_blocked(safe_driver):
     """
     with pytest.raises(
         ValueError,
-        match="Error validating query",
+        match="Multi-statement",
     ):
         await safe_driver.execute_query(query)
+
+    # A lone BEGIN is a single statement, so the statement-type check is its
+    # only line of defense.
+    with pytest.raises(
+        ValueError,
+        match="Error validating query",
+    ):
+        await safe_driver.execute_query("BEGIN")
 
 
 @pytest.mark.asyncio
@@ -358,8 +386,8 @@ async def test_allowed_functions(safe_driver):
 
 
 @pytest.mark.asyncio
-async def test_disallowed_functions(safe_driver):
-    """Test that disallowed functions are blocked"""
+async def test_disallowed_functions(safe_driver, mock_sql_driver):
+    """Volatile/unknown functions are blocked; only the pg_proc probe runs"""
     queries = [
         "SELECT pg_sleep(1);",
         "SELECT pg_read_file('/etc/passwd');",
@@ -367,8 +395,132 @@ async def test_disallowed_functions(safe_driver):
     ]
 
     for query in queries:
-        with pytest.raises(ValueError, match="Error validating query"):
+        mock_sql_driver.execute_query.reset_mock()
+        with pytest.raises(ValueError, match="is not allowed"):
             await safe_driver.execute_query(query)
+        assert mock_sql_driver.execute_query.await_count == 1
+        probe_sql = mock_sql_driver.execute_query.await_args.args[0]
+        assert "pg_catalog.pg_proc" in probe_sql
+
+
+@pytest.mark.asyncio
+async def test_custom_function_proven_nonvolatile_allowed(safe_driver, mock_sql_driver):
+    """A function off the static allowlist runs once pg_proc proves every overload non-volatile"""
+    mock_sql_driver.execute_query.side_effect = [
+        [SqlDriver.RowResult(cells={"proname": "shape_area", "all_stable": True})],
+        [],
+    ]
+    query = "SELECT shape_area(shape) FROM leases"
+    await safe_driver.execute_query(query)
+    assert mock_sql_driver.execute_query.await_count == 2
+    probe_call = mock_sql_driver.execute_query.await_args_list[0]
+    assert "pg_catalog.pg_proc" in probe_call.args[0]
+    assert probe_call.kwargs == {"params": [["shape_area"]], "force_readonly": True}
+    assert mock_sql_driver.execute_query.await_args_list[1] == call("/* crystaldba */ " + query, params=None, force_readonly=True)
+
+
+@pytest.mark.asyncio
+async def test_postgis_nonvolatile_functions_allowed(safe_driver, mock_sql_driver):
+    """PostGIS functions proven non-volatile via pg_proc run in restricted mode."""
+    mock_sql_driver.execute_query.side_effect = [
+        [
+            SqlDriver.RowResult(cells={"proname": "st_distance", "all_stable": True}),
+            SqlDriver.RowResult(cells={"proname": "st_dwithin", "all_stable": True}),
+            SqlDriver.RowResult(cells={"proname": "st_srid", "all_stable": True}),
+        ],
+        [],
+    ]
+    query = "SELECT ST_SRID(geom3035), ST_Distance(geom3035, geom3035) FROM data.station WHERE ST_DWithin(geom3035, geom3035, 1000)"
+    await safe_driver.execute_query(query)
+    probe_call = mock_sql_driver.execute_query.await_args_list[0]
+    assert probe_call.kwargs == {"params": [["st_distance", "st_dwithin", "st_srid"]], "force_readonly": True}
+    assert mock_sql_driver.execute_query.await_args_list[1] == call("/* crystaldba */ " + query, params=None, force_readonly=True)
+
+
+@pytest.mark.asyncio
+async def test_custom_function_volatile_overload_blocked(safe_driver, mock_sql_driver):
+    """A name with any volatile overload is rejected even though it exists"""
+    mock_sql_driver.execute_query.side_effect = [
+        [SqlDriver.RowResult(cells={"proname": "allocate_subnet_vni", "all_stable": False})],
+    ]
+    with pytest.raises(ValueError, match="allocate_subnet_vni is not allowed"):
+        await safe_driver.execute_query("SELECT allocate_subnet_vni(7)")
+    assert mock_sql_driver.execute_query.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schema_qualified_custom_function(safe_driver, mock_sql_driver):
+    """Qualified names probe by their unqualified name but report the qualified one"""
+    mock_sql_driver.execute_query.side_effect = [[]]
+    with pytest.raises(ValueError, match=r"public\.no_such_func is not allowed"):
+        await safe_driver.execute_query("SELECT public.no_such_func(1)")
+    probe_call = mock_sql_driver.execute_query.await_args_list[0]
+    assert probe_call.kwargs == {"params": [["no_such_func"]], "force_readonly": True}
+
+
+@pytest.mark.asyncio
+async def test_mixed_known_and_unknown_functions_probe_only_unknown(safe_driver, mock_sql_driver):
+    """Allowlisted functions never reach the probe; only unknown names do"""
+    mock_sql_driver.execute_query.side_effect = [
+        [SqlDriver.RowResult(cells={"proname": "shape_area", "all_stable": True})],
+        [],
+    ]
+    await safe_driver.execute_query("SELECT count(*), shape_area(shape) FROM leases")
+    probe_call = mock_sql_driver.execute_query.await_args_list[0]
+    assert probe_call.kwargs == {"params": [["shape_area"]], "force_readonly": True}
+
+
+@pytest.mark.asyncio
+async def test_probe_returning_none_fails_closed(safe_driver, mock_sql_driver):
+    """A probe that yields no rows at all still rejects every unknown name"""
+    mock_sql_driver.execute_query.side_effect = [None]
+    with pytest.raises(ValueError, match="shape_area is not allowed"):
+        await safe_driver.execute_query("SELECT shape_area(shape) FROM leases")
+
+
+@pytest.mark.asyncio
+async def test_partial_proof_rejects_only_unproven(safe_driver, mock_sql_driver):
+    """With one proven and one volatile unknown, the rejection names only the volatile one"""
+    mock_sql_driver.execute_query.side_effect = [
+        [
+            SqlDriver.RowResult(cells={"proname": "shape_area", "all_stable": True}),
+            SqlDriver.RowResult(cells={"proname": "allocate_subnet_vni", "all_stable": False}),
+        ],
+    ]
+    with pytest.raises(ValueError, match=r"^Function allocate_subnet_vni is not allowed$"):
+        await safe_driver.execute_query("SELECT shape_area(shape), allocate_subnet_vni(7) FROM leases")
+
+
+@pytest.mark.asyncio
+async def test_probe_bytes_proname_accepted_when_nonvolatile(safe_driver, mock_sql_driver):
+    """Bytes proname returned in SQL_ASCII sessions is decoded cleanly."""
+    mock_sql_driver.execute_query.side_effect = [
+        [SqlDriver.RowResult(cells={"proname": b"st_srid", "all_stable": True})],
+        [],
+    ]
+    query = "SELECT ST_SRID(geom3035) FROM data.station"
+    await safe_driver.execute_query(query)
+    assert mock_sql_driver.execute_query.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_multi_statement_input_is_rejected(safe_driver, mock_sql_driver):
+    """One semicolon must not route around the streamed memory bound: multi-statement input cannot stream, so restricted mode rejects it."""
+    with pytest.raises(ValueError, match="Multi-statement"):
+        await safe_driver.execute_query("SELECT 1 AS a; SELECT 2 AS b")
+
+    mock_sql_driver.execute_query.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_last_truncation_mirrors_wrapped_driver(safe_driver, mock_sql_driver):
+    """SafeSqlDriver exposes the wrapped driver's truncation info to callers holding only the wrapper."""
+    truncation = ResultTruncation(rows_returned=5, bytes_returned=100, max_rows=5, max_bytes=1000)
+    mock_sql_driver.last_truncation = truncation
+
+    await safe_driver.execute_query("SELECT * FROM users")
+
+    assert safe_driver.last_truncation is truncation
 
 
 @pytest.mark.asyncio
@@ -763,7 +915,7 @@ async def test_query_with_whitespace(safe_driver, mock_sql_driver):
 
 
 @pytest.mark.asyncio
-async def test_from_clause_dangerous_function_blocked(safe_driver):
+async def test_from_clause_dangerous_function_blocked(safe_driver, mock_sql_driver):
     """Test that dangerous functions in FROM clause are blocked (CVE: RangeFunction bypass)"""
     queries = [
         "SELECT * FROM pg_read_file('/etc/passwd') AS t",
@@ -772,8 +924,11 @@ async def test_from_clause_dangerous_function_blocked(safe_driver):
         "SELECT * FROM pg_stat_file('/etc/passwd') AS t",
     ]
     for query in queries:
-        with pytest.raises(ValueError, match="Error validating query"):
+        mock_sql_driver.execute_query.reset_mock()
+        with pytest.raises(ValueError, match="is not allowed"):
             await safe_driver.execute_query(query)
+        assert mock_sql_driver.execute_query.await_count == 1
+        assert "pg_catalog.pg_proc" in mock_sql_driver.execute_query.await_args.args[0]
 
 
 @pytest.mark.asyncio
@@ -806,12 +961,15 @@ def _validation_cause(exc_info) -> str:
         "WITH c AS (SELECT * FROM pg_read_file('/etc/passwd') AS t) SELECT * FROM c",
     ],
 )
-async def test_nested_dangerous_function_is_named_and_blocked(safe_driver, query):
+async def test_nested_dangerous_function_is_named_and_blocked(safe_driver, mock_sql_driver, query):
     """A disallowed function is rejected wherever the AST nests it, and the error names it"""
-    with pytest.raises(ValueError, match="Error validating query") as exc_info:
+    mock_sql_driver.execute_query.reset_mock()
+    with pytest.raises(ValueError, match="is not allowed") as exc_info:
         await safe_driver.execute_query(query)
     assert "is not allowed" in _validation_cause(exc_info)
     assert "pg_read_file" in _validation_cause(exc_info) or "pg_ls_dir" in _validation_cause(exc_info)
+    assert mock_sql_driver.execute_query.await_count == 1
+    assert "pg_catalog.pg_proc" in mock_sql_driver.execute_query.await_args.args[0]
 
 
 @pytest.mark.asyncio

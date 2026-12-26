@@ -35,6 +35,7 @@ from .sql import DbConnPool
 from .sql import SafeSqlDriver
 from .sql import SqlDriver
 from .sql import check_hypopg_installation_status
+from .sql import client_query_timeout_seconds
 from .sql import obfuscate_password
 from .top_queries import TopQueriesCalc
 
@@ -45,9 +46,24 @@ mcp = FastMCP("postgres-mcp")
 PG_STAT_STATEMENTS = "pg_stat_statements"
 HYPOPG_EXTENSION = "hypopg"
 
+# Enough of the SQL to identify a query in logs without letting a giant literal
+# bloat the log stream.
+LOGGED_SQL_MAX_LENGTH = 2000
+
 ResponseType = List[types.TextContent | types.ImageContent | types.EmbeddedResource]
 
 logger = logging.getLogger(__name__)
+
+# SQL attribution lines must arrive as single entries, so they bypass
+# FastMCP's rich root handler, which wraps records at terminal width and splits
+# one message across log lines — breaking the request_id join. StreamHandler()
+# defaults to sys.stderr so stdio MCP JSON-RPC framing on stdout is untouched.
+sql_log = logging.getLogger("postgres_mcp.sql_audit")
+sql_log.setLevel(logging.INFO)
+sql_log.propagate = False
+sql_log_handler = logging.StreamHandler()
+sql_log_handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+sql_log.addHandler(sql_log_handler)
 
 
 class AccessMode(str, Enum):
@@ -69,7 +85,7 @@ async def get_sql_driver() -> Union[SqlDriver, SafeSqlDriver]:
 
     if current_access_mode == AccessMode.RESTRICTED:
         logger.debug("Using SafeSqlDriver with restrictions (RESTRICTED mode)")
-        return SafeSqlDriver(sql_driver=base_driver, timeout=30)  # 30 second timeout
+        return SafeSqlDriver(sql_driver=base_driver, timeout=client_query_timeout_seconds())
     else:
         logger.debug("Using unrestricted SqlDriver (UNRESTRICTED mode)")
         return base_driver
@@ -366,6 +382,9 @@ If there is no hypothetical index, you can pass an empty list.""",
         analyze: When True, actually runs the query for real statistics
         hypothetical_indexes: Optional list of indexes to simulate
     """
+    # With analyze=True this executes the caller's query, so it can crash the
+    # server just like execute_sql — log it the same way.
+    log_tool_sql("explain_query[analyze]" if analyze else "explain_query", sql)
     try:
         sql_driver = await get_sql_driver()
         explain_tool = ExplainPlanTool(sql_driver=sql_driver)
@@ -415,16 +434,51 @@ If there is no hypothetical index, you can pass an empty list.""",
         return format_error_response(str(e))
 
 
+def log_tool_sql(tool_name: str, sql: str) -> None:
+    """Log the SQL a tool was asked to run, before it runs.
+
+    If the query kills the server (e.g. an OOM on a huge result set), this is
+    the log line that identifies it. Includes the caller's x-request-id header
+    when one is present so the query can be correlated with upstream proxy logs.
+    """
+    text = " ".join(sql.split())
+    # Blank remaining control characters (e.g. raw ESC): crafted SQL must not
+    # be able to spoof or overwrite output in terminals tailing the logs.
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    # Redact password=... shapes (dblink/FDW connection strings).
+    text = obfuscate_password(text) or ""
+    if len(text) > LOGGED_SQL_MAX_LENGTH:
+        text = f"{text[:LOGGED_SQL_MAX_LENGTH]}... [truncated, {len(sql)} chars total]"
+    request_id = "-"
+    try:
+        request = mcp.get_context().request_context.request
+        if request is not None:
+            request_id = request.headers.get("x-request-id") or "-"
+    except Exception:
+        # stdio transport, or called outside a request context.
+        pass
+    sql_log.info(f"{tool_name} request_id={request_id} sql={text}")
+
+
 # Query function declaration without the decorator - we'll add it dynamically based on access mode
 async def execute_sql(
     sql: str = Field(description="SQL to run", default="all"),
 ) -> ResponseType:
     """Executes a SQL query against the database."""
+    log_tool_sql("execute_sql", sql)
     try:
         sql_driver = await get_sql_driver()
         rows = await sql_driver.execute_query(sql)  # type: ignore
         if rows is None:
             return format_text_response("No results")
+        truncation = sql_driver.last_truncation
+        if truncation is not None:
+            return format_text_response(
+                f"{list([r.cells for r in rows])}\n\n"
+                f"NOTICE: result truncated at {truncation.rows_returned} rows "
+                f"(server caps: POSTGRES_MCP_MAX_RESULT_ROWS={truncation.max_rows}, POSTGRES_MCP_MAX_RESULT_BYTES={truncation.max_bytes}). "
+                "Narrow the query — add a LIMIT, a tighter WHERE clause, or an aggregate — instead of retrying."
+            )
         return format_text_response(list([r.cells for r in rows]))
     except Exception as e:
         logger.error(f"Error executing query: {e}")
@@ -474,6 +528,9 @@ async def analyze_query_indexes(
     method: Literal["dta", "llm"] = Field(description="Method to use for analysis", default="dta"),
 ) -> ResponseType:
     """Analyze a list of SQL queries and recommend optimal indexes."""
+    sql_log.info(f"analyze_query_indexes: {len(queries)} queries")
+    for query in queries:
+        log_tool_sql("analyze_query_indexes", query)
     if len(queries) == 0:
         return format_error_response("Please provide a non-empty list of queries to analyze.")
     if len(queries) > MAX_NUM_INDEX_TUNING_QUERIES:
@@ -603,6 +660,11 @@ async def main():
         help="Port for streamable HTTP server (default: 8000)",
     )
     parser.add_argument(
+        "--stateless-http",
+        action="store_true",
+        help="Serve streamable HTTP statelessly: retain no per-session server state, so sessions clients never DELETE cannot leak memory",
+    )
+    parser.add_argument(
         "--allowed-hosts",
         type=parse_allowed_hosts,
         action="extend",
@@ -686,6 +748,7 @@ async def main():
     elif args.transport == "streamable-http":
         mcp.settings.host = args.streamable_http_host
         mcp.settings.port = args.streamable_http_port
+        mcp.settings.stateless_http = args.stateless_http
         configure_host_check(args.allowed_hosts or [])
         warn_if_exposed(args.transport)
         await mcp.run_streamable_http_async()

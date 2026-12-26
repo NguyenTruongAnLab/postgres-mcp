@@ -82,6 +82,7 @@ from psycopg.sql import Composable
 from psycopg.sql import Literal
 from typing_extensions import LiteralString
 
+from .sql_driver import ResultTruncation
 from .sql_driver import SqlDriver
 
 logger = logging.getLogger(__name__)
@@ -893,6 +894,16 @@ class SafeSqlDriver(SqlDriver):
         "postgis_topology",
     }
 
+    # Functions that execute query text supplied as a string argument and bypass
+    # AST validation. Rejected synchronously even before probing pg_proc (some
+    # overloads such as ts_rewrite(tsquery, tsquery, tsquery) are immutable).
+    DENIED_FUNCTIONS: ClassVar[set[str]] = {
+        "ts_stat",
+        "ts_rewrite",
+    }
+
+    last_truncation: Optional[ResultTruncation] = None
+
     def __init__(self, sql_driver: SqlDriver, timeout: float | None = None):
         """Initialize with an underlying SQL driver and optional timeout.
 
@@ -902,9 +913,14 @@ class SafeSqlDriver(SqlDriver):
         """
         self.sql_driver = sql_driver
         self.timeout = timeout
+        self.last_truncation = None
 
-    def _validate_node(self, node: Node, calls: _ImplicitCalls) -> None:
+    def _validate_node(self, node: Node, calls: _ImplicitCalls, unknown_funcs: set[str]) -> None:
         """Recursively validate a node and all its children.
+
+        Function calls outside ALLOWED_FUNCTIONS (and not in DENIED_FUNCTIONS)
+        are collected into unknown_funcs; execute_query() allows them only when
+        pg_catalog.pg_proc proves every overload non-volatile (IMMUTABLE/STABLE).
 
         Names that PostgreSQL may call as a function without call syntax, and that are not
         allowed functions, are recorded in calls for execute_query to check against pg_proc.
@@ -931,8 +947,10 @@ class SafeSqlDriver(SqlDriver):
             # Strip pg_catalog schema if present
             match = self.PG_CATALOG_PATTERN.match(func_name)
             unqualified_name = match.group(1) if match else func_name
-            if unqualified_name not in self.ALLOWED_FUNCTIONS:
+            if unqualified_name in self.DENIED_FUNCTIONS:
                 raise ValueError(f"Function {func_name} is not allowed")
+            if unqualified_name not in self.ALLOWED_FUNCTIONS:
+                unknown_funcs.add(func_name)
 
         # Record names that may be implicit function calls; see _ImplicitCalls.
         if isinstance(node, A_Indirection):
@@ -950,11 +968,11 @@ class SafeSqlDriver(SqlDriver):
         if isinstance(node, SelectStmt) and getattr(node, "lockingClause", None):
             raise ValueError("Locking clause on select is prohibited")
 
-        # Reject EXPLAIN ANALYZE statements
+        # EXPLAIN ANALYZE executes the inner statement, so only allow it over a SELECT
         if isinstance(node, ExplainStmt):
             for option in node.options or []:
-                if isinstance(option, DefElem) and option.defname == "analyze":
-                    raise ValueError("EXPLAIN ANALYZE is not supported")
+                if isinstance(option, DefElem) and option.defname == "analyze" and not isinstance(node.query, SelectStmt):
+                    raise ValueError("EXPLAIN ANALYZE is only supported for SELECT statements")
 
         # Reject CREATE EXTENSION statements
         if isinstance(node, CreateExtensionStmt):
@@ -973,9 +991,9 @@ class SafeSqlDriver(SqlDriver):
                 # Skip attributes that don't exist (this is normal in pglast)
                 continue
 
-            self._validate_children(attr, calls)
+            self._validate_children(attr, calls, unknown_funcs)
 
-    def _validate_children(self, value: object, calls: _ImplicitCalls) -> None:
+    def _validate_children(self, value: object, calls: _ImplicitCalls, unknown_funcs: set[str]) -> None:
         """Validate a node attribute, descending through lists and tuples at any depth.
 
         pglast represents some C ``List*`` of ``List*`` values as nested tuples
@@ -984,26 +1002,33 @@ class SafeSqlDriver(SqlDriver):
         still go through the allowlist checks.
         """
         if isinstance(value, Node):
-            self._validate_node(value, calls)
+            self._validate_node(value, calls, unknown_funcs)
         elif isinstance(value, (list, tuple)):
             for item in value:
-                self._validate_children(item, calls)
+                self._validate_children(item, calls, unknown_funcs)
 
-    def _validate(self, query: str) -> set[str]:
+    def _validate(self, query: str) -> tuple[set[str], set[str]]:
         """Validate query is safe to execute.
 
-        Returns the names that PostgreSQL may call as functions without call syntax and that
-        are not allowed functions; the caller must check them with
-        _reject_implicit_function_calls before executing the query.
+        Returns ``(implicit_names, unknown_funcs)``:
+        - ``implicit_names`` are names that PostgreSQL may call as functions without call syntax
+          and must be checked by ``_reject_implicit_function_calls``.
+        - ``unknown_funcs`` are explicit calls outside ALLOWED_FUNCTIONS (and not in
+          DENIED_FUNCTIONS) that must be cleared by ``_reject_unproven_functions``.
         """
         calls = _ImplicitCalls()
+        unknown_funcs: set[str] = set()
         try:
             # Parse the SQL using pglast
             parsed = pglast.parse_sql(query)
-            # Pretty print the parsed SQL for debugging
-            # print("Parsed SQL:")
-            # import pprint
-            # pprint.pprint(parsed)
+
+            # Multi-statement input cannot be streamed (single-row mode is one
+            # statement only), so it would fall back to execute(), which
+            # buffers the entire raw result client-side before the result-set
+            # caps can apply — one semicolon would bypass the memory bound.
+            # MCP callers can issue statements as separate calls.
+            if len(parsed) > 1:
+                raise ValueError("Multi-statement queries are not allowed in restricted mode. Issue each statement as its own call.")
 
             # Validate each statement
             try:
@@ -1020,14 +1045,38 @@ class SafeSqlDriver(SqlDriver):
                             raise ValueError(
                                 "Only SELECT, ANALYZE, VACUUM, EXPLAIN, SHOW and other read-only statements are allowed. Received: " + str(stmt)
                             )
-                    self._validate_node(stmt, calls)
+                    self._validate_node(stmt, calls, unknown_funcs)
             except Exception as e:
                 raise ValueError(f"Error validating query: {query}") from e
 
         except pglast.parser.ParseError as e:
             raise ValueError("Failed to parse SQL statement") from e
 
-        return calls.names()
+        return calls.names(), unknown_funcs
+
+    async def _reject_unproven_functions(self, func_names: set[str]) -> None:
+        """Allow a function outside ALLOWED_FUNCTIONS only when pg_catalog.pg_proc
+        proves every overload of its name non-volatile (IMMUTABLE/STABLE cannot write
+        or carry side effects). Volatile names and names absent from pg_proc
+        are rejected — fail closed."""
+        probe_names = sorted({name.rsplit(".", 1)[-1] for name in func_names})
+        # Same identifier truncation safeguard as _reject_implicit_function_calls.
+        unsure = sorted(n for n in probe_names if not n.isascii() and len(n.encode()) >= 60)
+        if unsure:
+            raise ValueError(f"Function {', '.join(unsure)} is too long to check against the function catalog; query rejected")
+        rows = await self.sql_driver.execute_query(
+            "SELECT proname, bool_and(provolatile <> 'v') AS all_stable FROM pg_catalog.pg_proc WHERE proname = ANY(%s::name[]) GROUP BY proname",
+            params=[probe_names],
+            force_readonly=True,
+        )
+        proven = {
+            (row.cells["proname"].decode(errors="replace") if isinstance(row.cells["proname"], bytes) else str(row.cells["proname"]))
+            for row in (rows or [])
+            if row.cells["all_stable"]
+        }
+        rejected = sorted(name for name in func_names if name.rsplit(".", 1)[-1] not in proven)
+        if rejected:
+            raise ValueError(f"Function {', '.join(rejected)} is not allowed")
 
     async def _reject_implicit_function_calls(self, names: set[str]) -> None:
         """Reject names from _validate that are functions outside ALLOWED_FUNCTIONS.
@@ -1068,36 +1117,44 @@ class SafeSqlDriver(SqlDriver):
         force_readonly: bool = True,  # do not use value passed in
     ) -> Optional[list[SqlDriver.RowResult]]:  # noqa: UP007
         """Execute a query after validating it is safe"""
-        names = self._validate(query)
+        names, unknown_funcs = self._validate(query)
 
+        self.last_truncation = None
         # NOTE: Always force readonly=True in SafeSqlDriver regardless of what was passed
-        if self.timeout:
-            try:
-                async with asyncio.timeout(self.timeout):
-                    if names:
-                        await self._reject_implicit_function_calls(names)
-                    return await self.sql_driver.execute_query(
-                        f"/* crystaldba */ {query}",
-                        params=params,
-                        force_readonly=True,
-                    )
-            except asyncio.TimeoutError as e:
-                logger.warning(f"Query execution timed out after {self.timeout} seconds: {query[:100]}...")
-                raise ValueError(
-                    f"Query execution timed out after {self.timeout} seconds in restricted mode. "
-                    "Consider simplifying your query or increasing the timeout."
-                ) from e
-            except Exception as e:
-                logger.error(f"Error executing query: {e}")
-                raise
-        else:
-            if names:
-                await self._reject_implicit_function_calls(names)
-            return await self.sql_driver.execute_query(
-                f"/* crystaldba */ {query}",
-                params=params,
-                force_readonly=True,
-            )
+        try:
+            if self.timeout:
+                try:
+                    async with asyncio.timeout(self.timeout):
+                        if unknown_funcs:
+                            await self._reject_unproven_functions(unknown_funcs)
+                        if names:
+                            await self._reject_implicit_function_calls(names)
+                        return await self.sql_driver.execute_query(
+                            f"/* crystaldba */ {query}",
+                            params=params,
+                            force_readonly=True,
+                        )
+                except asyncio.TimeoutError as e:
+                    logger.warning(f"Query execution timed out after {self.timeout} seconds: {query[:100]}...")
+                    raise ValueError(
+                        f"Query execution timed out after {self.timeout} seconds in restricted mode. "
+                        "Consider simplifying your query or increasing the timeout."
+                    ) from e
+                except Exception as e:
+                    logger.error(f"Error executing query: {e}")
+                    raise
+            else:
+                if unknown_funcs:
+                    await self._reject_unproven_functions(unknown_funcs)
+                if names:
+                    await self._reject_implicit_function_calls(names)
+                return await self.sql_driver.execute_query(
+                    f"/* crystaldba */ {query}",
+                    params=params,
+                    force_readonly=True,
+                )
+        finally:
+            self.last_truncation = getattr(self.sql_driver, "last_truncation", None)
 
     @staticmethod
     def sql_to_query(sql: Composable) -> str:

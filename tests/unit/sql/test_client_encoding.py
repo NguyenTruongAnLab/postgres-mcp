@@ -160,6 +160,14 @@ async def test_readonly_execution_runs_on_utf8_connection():
     cursor = AsyncMock()
     cursor.nextset = MagicMock(return_value=None)
     cursor.description = None
+    streamed: list[object] = []
+
+    async def _stream(query: object, params: object = None):
+        streamed.append(query)
+        if False:
+            yield {}
+
+    cursor.stream = _stream
     cursor_cm = MagicMock()
     cursor_cm.__aenter__ = AsyncMock(return_value=cursor)
     cursor_cm.__aexit__ = AsyncMock(return_value=None)
@@ -168,11 +176,11 @@ async def test_readonly_execution_runs_on_utf8_connection():
 
     result = await driver._execute_with_connection(connection, "SELECT 1", None, force_readonly=True)  # type: ignore[reportPrivateUsage]
 
-    assert result is None
+    assert result == []
     connection.cursor.assert_called_once()
     executed = [c.args[0] for c in cursor.execute.await_args_list]
     assert executed[0] == "BEGIN TRANSACTION READ ONLY"
-    assert "SELECT 1" in executed
+    assert streamed == ["SELECT 1"]
 
 
 # --- real database ----------------------------------------------------------------------------
